@@ -19,6 +19,8 @@ _RULE_DESCRIPTIONS: dict[str, str] = {
     "PB002": "Direct repeat_interleave on packed multimodal visual tensor scrambles multi-image beams.",
     "PB003": "Cached rope_deltas continuation branch unguarded against new multimodal turn tokens.",
     "PB004": "Raw grid_thw.prod() patch count missing spatial_merge_size division.",
+    "PB005": "3D M-RoPE position_ids expanded along dim=0 instead of batch dim=1.",
+    "PB006": "attention_mask.cumsum() used for position_ids without inline masked_fill guard.",
 }
 
 

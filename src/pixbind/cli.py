@@ -15,7 +15,12 @@ from rich.console import Console
 from pixbind.bench.suite import run_benchmark
 from pixbind.demo import run_demo
 from pixbind.lint.vlm_linter import lint_path
-from pixbind.minimizer.ddmin import SUPPORTED_BUG_MODES, BugMode, minimize_failing_manifest
+from pixbind.minimizer.ddmin import (
+    SUPPORTED_BUG_MODES,
+    BugMode,
+    minimize_captured_trace,
+    minimize_failing_manifest,
+)
 from pixbind.models import EpistemicVerdict, MultimodalManifest, VerificationReport
 from pixbind.mrope.lattice import compute_qwen_mrope_reference
 from pixbind.provenance.verifier import (
@@ -218,77 +223,95 @@ def minimize(
     manifest_file: Path = typer.Argument(
         ..., exists=True, readable=True, help="Path to failing MultimodalManifest JSON."
     ),
+    tensors_file: Path | None = typer.Option(
+        None,
+        "--tensors",
+        exists=True,
+        readable=True,
+        help="Optional real captured failing .npz trace to minimize directly with Zeller ddmin.",
+    ),
     bug_mode: str = typer.Option(
         "beam_repeat_interleave",
         "--bug-mode",
-        help="Bug mode: beam_repeat_interleave | non_bool_row0_clone | mrope_flat_visual.",
+        help="Synthetic bug mode (when --tensors is omitted): beam_repeat_interleave | non_bool_row0_clone | mrope_flat_visual.",
     ),
     repro_out: Path | None = typer.Option(
-        None, "--repro-out", help="Write standalone zero-pixbind synthetic witness script to path."
+        None, "--repro-out", help="Write standalone zero-pixbind witness script to path."
     ),
     emit_json: bool = typer.Option(False, "--json", help="Emit JSON output to stdout."),
 ) -> None:
-    """Minimize a failing multimodal batch with fixpoint Zeller ddmin and emit a standalone witness."""
+    """Minimize a failing multimodal batch (real --tensors trace or synthetic mode) with Zeller ddmin."""
     try:
-        if bug_mode not in SUPPORTED_BUG_MODES:
-            raise ValueError(
-                f"Unsupported --bug-mode: {bug_mode!r}; expected one of {sorted(SUPPORTED_BUG_MODES)}"
-            )
-        typed_mode = cast(BugMode, bug_mode)
         manifest = MultimodalManifest.model_validate_json(manifest_file.read_text(encoding="utf-8"))
+        if tensors_file is not None:
+            with np.load(tensors_file, allow_pickle=False) as data:
+                if "input_ids" not in data:
+                    raise ValueError("NPZ archive must contain 'input_ids'.")
+                res = minimize_captured_trace(
+                    manifest,
+                    data["input_ids"],
+                    inputs_embeds=data.get("inputs_embeds"),
+                    position_ids=data.get("position_ids"),
+                    attention_mask=data.get("attention_mask"),
+                    text_embeds=data.get("text_embeds"),
+                )
+        else:
+            if bug_mode not in SUPPORTED_BUG_MODES:
+                raise ValueError(
+                    f"Unsupported --bug-mode: {bug_mode!r}; expected one of {sorted(SUPPORTED_BUG_MODES)}"
+                )
+            typed_mode = cast(BugMode, bug_mode)
 
-        def _eval_fn(sub: MultimodalManifest) -> VerificationReport:
-            if typed_mode == "beam_repeat_interleave":
-                beams = max(2, sub.num_beams)
-                em = expand_manifest_for_beams(sub, beams)
-                s_ids, s_attn = build_multimodal_sequence(em)
-                s_txt = np.zeros((s_ids.shape[0], s_ids.shape[1], 64), dtype=np.float32)
-                s_vis = expand_visual_features_for_beams(
-                    sub, build_sentinel_stream(sub, 64), beams, buggy_per_image_repeat=True
-                )
-                return verify_multimodal_binding(
-                    em,
-                    s_ids,
-                    inputs_embeds=scatter_visual_embeds(
+            def _eval_fn(sub: MultimodalManifest) -> VerificationReport:
+                if typed_mode == "beam_repeat_interleave":
+                    beams = max(2, sub.num_beams)
+                    em = expand_manifest_for_beams(sub, beams)
+                    s_ids, s_attn = build_multimodal_sequence(em)
+                    s_txt = np.zeros((s_ids.shape[0], s_ids.shape[1], 64), dtype=np.float32)
+                    s_vis = expand_visual_features_for_beams(
+                        sub, build_sentinel_stream(sub, 64), beams, buggy_per_image_repeat=True
+                    )
+                    return verify_multimodal_binding(
+                        em,
                         s_ids,
-                        s_txt,
-                        s_vis,
-                        image_token_id=sub.image_token_id,
-                        video_token_id=sub.video_token_id,
-                    ),
-                    attention_mask=s_attn,
-                )
-            if typed_mode == "non_bool_row0_clone":
+                        inputs_embeds=scatter_visual_embeds(
+                            s_ids,
+                            s_txt,
+                            s_vis,
+                            image_token_id=sub.image_token_id,
+                            video_token_id=sub.video_token_id,
+                        ),
+                        attention_mask=s_attn,
+                    )
+                if typed_mode == "non_bool_row0_clone":
+                    s_ids, s_attn = build_multimodal_sequence(sub)
+                    s_txt = np.zeros((s_ids.shape[0], s_ids.shape[1], 64), dtype=np.float32)
+                    s_vis = build_sentinel_stream(sub, 64)
+                    return verify_multimodal_binding(
+                        sub,
+                        s_ids,
+                        inputs_embeds=scatter_visual_embeds(
+                            s_ids,
+                            s_txt,
+                            s_vis,
+                            image_token_id=sub.image_token_id,
+                            video_token_id=sub.video_token_id,
+                            buggy_non_bool_row0_clone=True,
+                        ),
+                        attention_mask=s_attn,
+                    )
                 s_ids, s_attn = build_multimodal_sequence(sub)
-                s_txt = np.zeros((s_ids.shape[0], s_ids.shape[1], 64), dtype=np.float32)
-                s_vis = build_sentinel_stream(sub, 64)
+                seq_len = s_ids.shape[1]
+                bsz = s_ids.shape[0]
+                flat = np.broadcast_to(
+                    np.arange(seq_len, dtype=np.int64)[None, None, :], (3, bsz, seq_len)
+                ).copy()
+                compute_qwen_mrope_reference(sub, s_ids, attention_mask=s_attn)
                 return verify_multimodal_binding(
-                    sub,
-                    s_ids,
-                    inputs_embeds=scatter_visual_embeds(
-                        s_ids,
-                        s_txt,
-                        s_vis,
-                        image_token_id=sub.image_token_id,
-                        video_token_id=sub.video_token_id,
-                        buggy_non_bool_row0_clone=True,
-                    ),
-                    attention_mask=s_attn,
+                    sub, s_ids, position_ids=flat, attention_mask=s_attn
                 )
-            # mrope_flat_visual
-            s_ids, s_attn = build_multimodal_sequence(sub)
-            seq_len = s_ids.shape[1]
-            bsz = s_ids.shape[0]
-            flat = np.broadcast_to(
-                np.arange(seq_len, dtype=np.int64)[None, None, :], (3, bsz, seq_len)
-            ).copy()
-            # Ensure reference works on sub so valid layout is tested
-            compute_qwen_mrope_reference(sub, s_ids, attention_mask=s_attn)
-            return verify_multimodal_binding(
-                sub, s_ids, position_ids=flat, attention_mask=s_attn
-            )
 
-        res = minimize_failing_manifest(manifest, _eval_fn, bug_mode=typed_mode)
+            res = minimize_failing_manifest(manifest, _eval_fn, bug_mode=typed_mode)
         if repro_out is not None:
             _atomic_write_text(repro_out, res.reproducer_code)
 

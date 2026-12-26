@@ -15,6 +15,10 @@ Static rules (zero code execution, safe on arbitrary untrusted Python repos):
                      images to be flattened to 1D text positions).
   - PB004 (warning): `grid_thw.prod(...)` used without dividing by `spatial_merge_size`
                      (cf. `vllm#23371`).
+  - PB005 (error):   `position_ids.repeat_interleave(..., dim=0)` inside a multimodal/3D M-RoPE
+                     function (3D M-RoPE shape is `(3, B, S)` — batch axis is `dim=1`, NOT `dim=0`!).
+  - PB006 (warning): `attention_mask.cumsum(-1)` used for `position_ids` without `masked_fill`
+                     guarding padded zero positions on left-padded multimodal sequences.
 """
 
 from __future__ import annotations
@@ -121,8 +125,13 @@ def _is_direct_tensor_ref(node: ast.AST, names: frozenset[str]) -> str | None:
     return None
 
 
+_PB006_GUARD_ATTRS: frozenset[str] = frozenset(
+    {"masked_fill", "masked_fill_", "where", "clamp", "clamp_", "clip", "clip_"}
+)
+
+
 class _VLMLintVisitor(ast.NodeVisitor):
-    """Scope-aware, flow-sensitive AST visitor for PB001-PB004."""
+    """Scope-aware, flow-sensitive AST visitor for PB001-PB006."""
 
     def __init__(self, lines: list[str], file_path: str) -> None:
         self.lines = lines
@@ -130,7 +139,21 @@ class _VLMLintVisitor(ast.NodeVisitor):
         self.findings: list[LintFinding] = []
         self._seen_keys: set[tuple[str, int, int]] = set()
         self._taint_stack: list[set[str]] = [set()]
+        self._guard_stack: list[set[str]] = [set()]
         self._func_stack: list[tuple[str, bool]] = []  # (func_name, accepts_vision)
+        self._ndim_guard: int = 0
+
+    @staticmethod
+    def _guarded_names(fn: ast.AST) -> set[str]:
+        out: set[str] = set()
+        for sub in ast.walk(fn):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr in _PB006_GUARD_ATTRS
+            ):
+                out.update(n.id for n in ast.walk(sub) if isinstance(n, ast.Name))
+        return out
 
     def _emit(
         self,
@@ -182,12 +205,14 @@ class _VLMLintVisitor(ast.NodeVisitor):
             is not None
         )
         self._taint_stack.append(set())
+        self._guard_stack.append(self._guarded_names(node))
         self._func_stack.append((node.name, accepts_vision))
         try:
             for stmt in node.body:
                 self.visit(stmt)
         finally:
             self._func_stack.pop()
+            self._guard_stack.pop()
             self._taint_stack.pop()
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -253,6 +278,7 @@ class _VLMLintVisitor(ast.NodeVisitor):
         for target in node.targets:
             self._update_taint_for_target(target, node.value)
         self._check_pb004_in_node(node)
+        self._check_pb006_in_assign(node)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         if node.value is not None:
@@ -324,32 +350,109 @@ class _VLMLintVisitor(ast.NodeVisitor):
                 "Group visual features/grids per sample before repeating each sample's full multi-image slice across beams.",
             )
 
+        # PB005: position_ids.repeat_interleave(..., dim=0/None) or torch.repeat_interleave(position_ids, ...)
+        # inside a multimodal function (suppressed inside explicit position_ids.ndim/shape guard!)
+        if self._func_stack and self._func_stack[-1][1] and not self._ndim_guard:
+            fn = node.func
+            is_method_pos = (
+                isinstance(fn, ast.Attribute)
+                and fn.attr == "repeat_interleave"
+                and _is_direct_tensor_ref(fn.value, frozenset({"position_ids"})) is not None
+            )
+            is_func_pos = (
+                isinstance(fn, ast.Attribute)
+                and fn.attr == "repeat_interleave"
+                and isinstance(fn.value, ast.Name)
+                and fn.value.id in ("torch", "np")
+                and bool(node.args)
+                and _is_direct_tensor_ref(node.args[0], frozenset({"position_ids"})) is not None
+            )
+            if is_method_pos or is_func_pos:
+                dim_pos = 2 if is_func_pos else 1
+                dim_node: ast.AST | None = next(
+                    (kw.value for kw in node.keywords if kw.arg == "dim"), None
+                )
+                if dim_node is None and len(node.args) > dim_pos:
+                    dim_node = node.args[dim_pos]
+                dim_is_bad = dim_node is None or (
+                    isinstance(dim_node, ast.Constant) and dim_node.value in (0, None)
+                )
+                if dim_is_bad:
+                    self._emit(
+                        "PB005",
+                        "error",
+                        node,
+                        "position_ids.repeat_interleave(..., dim=0/None) inside a multimodal function corrupts "
+                        "3D M-RoPE shape (3, B, S) by flattening or duplicating axes instead of batch dim=1.",
+                        "Check `batch_dim = 1 if position_ids.ndim == 3 else 0` before calling `repeat_interleave`.",
+                    )
+
         self.generic_visit(node)
+
+    def _check_pb006_in_assign(self, node: ast.Assign) -> None:
+        if not (self._func_stack and self._func_stack[-1][1]):
+            return
+        target_names = {t.id for t in node.targets if isinstance(t, ast.Name)}
+        if not any("position_ids" in name for name in target_names):
+            return
+        # Suppress if the variable is guarded by masked_fill/where/clamp anywhere in the function
+        if target_names & self._guard_stack[-1]:
+            return
+        val_src = ast.unparse(node.value)
+        if "attention_mask" in val_src and ".cumsum(" in val_src and "masked_fill" not in val_src:
+            self._emit(
+                "PB006",
+                "warning",
+                node,
+                "position_ids built from attention_mask.cumsum() without masked_fill guard; "
+                "ensure padded positions are masked so left-padding never corrupts M-RoPE offsets.",
+                "Apply `.masked_fill(attention_mask == 0, 0)` (or `1`) before using `position_ids`.",
+            )
+
+    def visit_IfExp(self, node: ast.IfExp) -> None:
+        test_src = ast.unparse(node.test)
+        g = int(
+            "position_ids" in test_src
+            and any(k in test_src for k in (".ndim", ".dim(", ".shape"))
+        )
+        self._ndim_guard += g
+        try:
+            self.generic_visit(node)
+        finally:
+            self._ndim_guard -= g
 
     def visit_If(self, node: ast.If) -> None:
         # PB003: stateful self.rope_deltas cached continuation without guarding new visual inputs
-        if self._func_stack and self._func_stack[-1][1]:
-            test_src = ast.unparse(node.test)
-            if (
-                "rope_deltas" in test_src
-                and "is not None" in test_src
-                and ("cache" in test_src or "past_key_values" in test_src)
-                and "image_grid_thw is None" not in test_src
-                and "pixel_values is None" not in test_src
-            ):
-                # Also check if body explicitly guards against new image_grid_thw/pixel_values
-                body_src = "\n".join(ast.unparse(s) for s in node.body)
-                if "image_grid_thw is not None" not in body_src and "get_rope_index" not in body_src:
-                    self._emit(
-                        "PB003",
-                        "warning",
-                        node,
-                        "Cached `rope_deltas` continuation branch does not guard against new "
-                        "`image_grid_thw`/`pixel_values` in the current turn; Turn-2 images "
-                        "will be silently flattened to 1D text positions.",
-                        "Recompute 3D M-RoPE via `get_rope_index` whenever the current turn introduces new visual tokens, even if `cache_length > 0`.",
-                    )
-        self.generic_visit(node)
+        test_src = ast.unparse(node.test)
+        if (
+            self._func_stack
+            and self._func_stack[-1][1]
+            and "rope_deltas" in test_src
+            and "is not None" in test_src
+            and ("cache" in test_src or "past_key_values" in test_src)
+            and "image_grid_thw is None" not in test_src
+            and "pixel_values is None" not in test_src
+        ):
+            body_src = "\n".join(ast.unparse(s) for s in node.body)
+            if "image_grid_thw is not None" not in body_src and "get_rope_index" not in body_src:
+                self._emit(
+                    "PB003",
+                    "warning",
+                    node,
+                    "Cached `rope_deltas` continuation branch does not guard against new "
+                    "`image_grid_thw`/`pixel_values` in the current turn; Turn-2 images "
+                    "will be silently flattened to 1D text positions.",
+                    "Recompute 3D M-RoPE via `get_rope_index` whenever the current turn introduces new visual tokens, even if `cache_length > 0`.",
+                )
+        g = int(
+            "position_ids" in test_src
+            and any(k in test_src for k in (".ndim", ".dim(", ".shape"))
+        )
+        self._ndim_guard += g
+        try:
+            self.generic_visit(node)
+        finally:
+            self._ndim_guard -= g
 
 
 def lint_source(source: str | bytes, file_path: str = "<string>") -> list[LintFinding]:

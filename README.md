@@ -42,14 +42,15 @@ Modern VLMs stitch vision patches into LLM token streams using fragile tensor gl
 
 3. **Static Non-Executing AST Multimodal Glue Linter (`pixbind lint`)**
    - Zero code execution; safe on untrusted repositories.
-   - Rules: `PB000` (parse/encoding error), `PB001` (flow-sensitive non-bool mask in `masked_scatter` or subscript assignment `embeds[int_mask] = ...`), `PB002` (direct `repeat_interleave` on packed multimodal tensors), `PB003` (unguarded cached `self.rope_deltas` continuation), `PB004` (`grid_thw.prod()` missing `spatial_merge_size`).
+   - Rules: `PB000` (parse/encoding error), `PB001` (flow-sensitive non-bool mask in `masked_scatter` or subscript assignment `embeds[int_mask] = ...`), `PB002` (direct `repeat_interleave` on packed multimodal tensors), `PB003` (unguarded cached `self.rope_deltas` continuation), `PB004` (`grid_thw.prod()` missing `spatial_merge_size`), `PB005` (`position_ids.repeat_interleave(..., dim=0/None)` corrupting `(3, B, S)` 3D M-RoPE), `PB006` (`attention_mask.cumsum()` without `masked_fill` guard).
 
-4. **Fixpoint Zeller `ddmin` Minimizer & Standalone Witness (`pixbind minimize`)**
-   - Jointly 1-minimal reduction over samples and images preserving all target `PixBindCause` failure signatures.
-   - Emits a standalone, zero-`pixbind`, pure-NumPy Python script that survives `python -O`.
+4. **Real Captured-Trace & Fixpoint Zeller `ddmin` Minimizer (`pixbind minimize`)**
+   - Minimize **real captured `.npz` traces** (`pixbind minimize manifest.json --tensors trace.npz`) preserving logical beam groups and emitting standalone zero-`pixbind` NumPy reproducers (survives `python -O`), OR minimize synthetic bug specs jointly across samples and images.
 
-5. **Live Offline `Qwen2_5_VLForConditionalGeneration` CPU Adapter (`pixbind.adapters.qwen25_vl_adapter`)**
-   - Optional extra (`pip install 'pixbind[transformers]'`). Base runtime wheel requires only `numpy`, `pydantic`, `rich`, `typer` — **zero PyTorch or Transformers required**.
+5. **Universal Drop-In PyTorch Probe & Live Multi-Architecture CPU Adapters**
+   - `pixbind.adapters.torch_probe.probe_vlm_forward(model, manifest)`: 3-line drop-in context manager capturing pre-scatter `text_embeds` (copied safely to avoid CPU float32 aliasing), post-scatter `inputs_embeds`, and `position_ids` on ANY PyTorch/HF VLM.
+   - Offline config-only CPU adapters for **both** 3D M-RoPE (`Qwen2_5_VLForConditionalGeneration`) and 1D-RoPE (`LlavaForConditionalGeneration`) — plus `pixbind.testing.assert_multimodal_binding(...)` for pytest suites.
+   - Base runtime wheel requires only `numpy`, `pydantic`, `rich`, `typer` — **zero PyTorch or Transformers required**.
 
 ---
 
@@ -105,10 +106,12 @@ Measured locally on Python 3.13 (`numpy==2.5.5`, `torch==2.16.0`, `transformers=
 |---|---|
 | `PixBindBench` (25 cases, exact cause-set equality) | **25/25 PASS** (~11 ms total) |
 | Confusion Matrix | **TP=14, FP=0, TN=7, FN=0, UNKNOWN=4/4** (`unknown_false_unsafe=0`, `unknown_false_safe=0`) |
-| `pytest` (unit + Hypothesis properties + 14 adversarial `gstack /review` regressions + 5 live `Qwen2.5-VL` CPU tests) | **32/32 PASS** (~3.9 s) |
-| `mypy --strict src` | **0 errors** across 23 files |
-| `ruff check src tests` | **0 issues** |
-| Live `transformers==5.27.1` `Qwen2_5_VLForConditionalGeneration` CPU checks | `clean_prefill` (FP32 & BF16) = `SAFE`; `beam_expand_precomputed` = `SAFE`; `beam_expand_raw_bug` (unchanged upstream `_expand_inputs_for_generation`) = `UNSAFE`; `cached_turn2_image_bug` (verified `DynamicCache` + 1D visual flattening) = `UNSAFE (MROPE_STALE_ROPE_DELTAS)` |
+| `pytest` (unit + Hypothesis + 14 `gstack` regressions + 200-case upstream differential oracle + live Qwen2.5-VL & LLaVA CPU tests) | **37/37 PASS** (~4.0 s) |
+| Upstream `Qwen2_5_VLModel.get_rope_index` Differential Check (200 randomized multi-image, fractional-video, left-padded batches) | **0/200 disagreements** (`position_ids` & `rope_deltas`) |
+| Vectorized 32,768-token Long-Context Scan (chunked bounded-RAM Stage 2) | **< 500 ms** on CPU (100% bit-exact scalar parity) |
+| `mypy --strict src` | **0 errors** across 26 files |
+| `ruff check src tests examples` | **0 issues** |
+| Live `transformers==5.27.1` CPU Oracles (`Qwen2.5-VL` 3D M-RoPE + `LLaVA` 1D-RoPE) | `Qwen2.5-VL` clean (FP32/BF16) = `SAFE`; raw beam expansion = `UNSAFE`; Turn-2 cached image = `UNSAFE (MROPE_STALE_ROPE_DELTAS)`; `LLaVA` 1D-RoPE clean = `SAFE`, swap = `UNSAFE`, unscattered = `UNSAFE (VISUAL_SLOT_UNSCATTERED)`, Engine 2 = `UNKNOWN (NON_3D_POSITION_IDS)` |
 
 ---
 

@@ -21,8 +21,13 @@ that:
 
 from __future__ import annotations
 
+import base64
+import io
 from collections.abc import Callable
-from typing import Literal
+from typing import Any, Literal
+
+import numpy as np
+from numpy.typing import NDArray
 
 from pixbind.models import (
     EpistemicVerdict,
@@ -32,6 +37,7 @@ from pixbind.models import (
     SampleManifest,
     VerificationReport,
 )
+from pixbind.verifier import verify_multimodal_binding
 
 BugMode = Literal["beam_repeat_interleave", "non_bool_row0_clone", "mrope_flat_visual"]
 SUPPORTED_BUG_MODES: frozenset[str] = frozenset(
@@ -398,4 +404,313 @@ def minimize_failing_manifest(
         probes_executed=probes,
         kept_sample_indices=[orig_idx for orig_idx, _ in cur_items],
         reproducer_code=reproducer_code,
+    )
+
+
+def _generate_captured_trace_reproducer(
+    minimized_manifest: MultimodalManifest,
+    input_ids: NDArray[Any],
+    *,
+    inputs_embeds: NDArray[Any] | None,
+    position_ids: NDArray[Any] | None,
+    attention_mask: NDArray[Any] | None,
+    text_embeds: NDArray[Any] | None,
+    need_prov: bool,
+    need_mrope: bool,
+    preserved_causes: list[PixBindCause],
+) -> str:
+    """Emit a self-contained zero-pixbind NumPy script embedding a minimized captured trace."""
+    buf = io.BytesIO()
+    arrays: dict[str, Any] = {"input_ids": np.asarray(input_ids)}
+    if inputs_embeds is not None:
+        arrays["inputs_embeds"] = np.asarray(inputs_embeds, dtype=np.float32)
+    if text_embeds is not None:
+        arrays["text_embeds"] = np.asarray(text_embeds, dtype=np.float32)
+    if position_ids is not None:
+        arrays["position_ids"] = np.asarray(position_ids, dtype=np.int64)
+    if attention_mask is not None:
+        arrays["attention_mask"] = np.asarray(attention_mask, dtype=np.int64)
+    np.savez_compressed(buf, **arrays)
+    b64_npz = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    samples_spec = [
+        {
+            "sample_id": s.sample_id,
+            "images": [
+                {
+                    "image_id": img.image_id,
+                    "grid_t": img.grid_t,
+                    "grid_h": img.grid_h,
+                    "grid_w": img.grid_w,
+                    "spatial_merge_size": img.spatial_merge_size,
+                    "modality": img.modality.value,
+                    "second_per_grid_t": img.second_per_grid_t,
+                    "tokens_per_second": img.tokens_per_second,
+                }
+                for img in s.images
+            ],
+        }
+        for s in minimized_manifest.samples
+    ]
+    causes_list = [c.value for c in preserved_causes]
+
+    lines = [
+        "#!/usr/bin/env python3",
+        "# Standalone zero-pixbind captured-trace reproducer (survives `python -O`).",
+        "# Embeds the ddmin-minimized real captured tensors and independently verifies provenance + 3D M-RoPE.",
+        "from __future__ import annotations",
+        "",
+        "import base64",
+        "import io",
+        "from collections import Counter",
+        "import numpy as np",
+        "",
+        f"IMAGE_TOKEN_ID = {int(minimized_manifest.image_token_id)!r}",
+        f"VIDEO_TOKEN_ID = {int(minimized_manifest.video_token_id)!r}",
+        f"SAMPLES_SPEC = {samples_spec!r}",
+        f"NEED_PROV = {bool(need_prov)!r}",
+        f"NEED_MROPE = {bool(need_mrope)!r}",
+        f"EXPECTED_CAUSES = {causes_list!r}",
+        f"TRACE_NPZ_B64 = {b64_npz!r}",
+        "",
+        "def crc8_smbus(data: bytes) -> int:",
+        "    crc = 0",
+        "    for b in data:",
+        "        crc ^= b",
+        "        for _ in range(8):",
+        "            crc = ((crc << 1) ^ 0x07) & 0xFF if (crc & 0x80) else (crc << 1) & 0xFF",
+        "    return crc",
+        "",
+        "def decode_sentinel(vec: np.ndarray) -> tuple[int, int, int, int, int] | None:",
+        "    if vec.shape[0] < 64 or not np.all(np.isfinite(vec)):",
+        "        return None",
+        "    bits = (vec[:64] > 0.0).astype(np.uint8)",
+        "    raw = np.packbits(bits)",
+        "    if ((int(raw[0]) << 8) | int(raw[1])) != 0xA55A:",
+        "        return None",
+        "    if int(raw[7]) != crc8_smbus(raw[:7].tobytes()):",
+        "        return None",
+        "    return (int(raw[2]), int(raw[3]), int(raw[4]), int(raw[5]), int(raw[6]))",
+        "",
+        "def compute_expected_mrope(ids_row: np.ndarray, attn_row: np.ndarray, imgs: list[dict]) -> np.ndarray | None:",
+        "    act = np.flatnonzero(attn_row != 0)",
+        "    pos = np.zeros((3, ids_row.shape[0]), dtype=np.int64)",
+        "    st, i, bi = 0, 0, 0",
+        "    while i < act.size:",
+        "        p = int(act[i])",
+        "        tok = int(ids_row[p])",
+        "        if tok in (IMAGE_TOKEN_ID, VIDEO_TOKEN_ID):",
+        "            if bi >= len(imgs):",
+        "                return None",
+        "            spec = imgs[bi]; bi += 1",
+        "            m = int(spec['spatial_merge_size'])",
+        "            mt, mh, mw = int(spec['grid_t']), int(spec['grid_h']) // m, int(spec['grid_w']) // m",
+        "            n = mt * mh * mw",
+        "            idx = act[i : i + n]",
+        "            if idx.size != n:",
+        "                return None",
+        "            if spec['modality'] == 'video' and mt > 1 and spec['second_per_grid_t'] is not None and spec['tokens_per_second'] is not None:",
+        "                ti = float(spec['second_per_grid_t']) * float(spec['tokens_per_second'])",
+        "                t_off = [int(t * ti) for t in range(mt)]",
+        "            else:",
+        "                t_off = list(range(mt))",
+        "            k = 0",
+        "            bmax = st",
+        "            for t in range(mt):",
+        "                for h in range(mh):",
+        "                    for w in range(mw):",
+        "                        tv, hv, wv = st + t_off[t], st + h, st + w",
+        "                        pos[0, idx[k]], pos[1, idx[k]], pos[2, idx[k]] = tv, hv, wv",
+        "                        bmax = max(bmax, tv, hv, wv)",
+        "                        k += 1",
+        "            st = bmax + 1",
+        "            i += n",
+        "        else:",
+        "            pos[:, p] = st",
+        "            st += 1",
+        "            i += 1",
+        "    return pos if bi == len(imgs) else None",
+        "",
+        "def main() -> int:",
+        "    raw_bytes = base64.b64decode(TRACE_NPZ_B64)",
+        "    with np.load(io.BytesIO(raw_bytes), allow_pickle=False) as data:",
+        "        input_ids = data['input_ids']",
+        "        inputs_embeds = data.get('inputs_embeds')",
+        "        text_embeds = data.get('text_embeds')",
+        "        position_ids = data.get('position_ids')",
+        "        attn = data.get('attention_mask')",
+        "        if attn is None:",
+        "            attn = np.ones_like(input_ids)",
+        "",
+        "    prov_viol = 0",
+        "    mrope_viol = 0",
+        "    for b, spec in enumerate(SAMPLES_SPEC):",
+        "        sid = int(spec['sample_id'])",
+        "        exp_origins = []",
+        "        for img in spec['images']:",
+        "            m = int(img['spatial_merge_size'])",
+        "            for t in range(int(img['grid_t'])):",
+        "                for h in range(int(img['grid_h']) // m):",
+        "                    for w in range(int(img['grid_w']) // m):",
+        "                        exp_origins.append((sid, int(img['image_id']), t, h, w))",
+        "        vis_pos = np.flatnonzero(((input_ids[b] == IMAGE_TOKEN_ID) | (input_ids[b] == VIDEO_TOKEN_ID)) & (attn[b] != 0))",
+        "        if len(vis_pos) != len(exp_origins):",
+        "            prov_viol += abs(len(vis_pos) - len(exp_origins)) + 1",
+        "        if inputs_embeds is not None:",
+        "            for idx in range(min(len(vis_pos), len(exp_origins))):",
+        "                p = int(vis_pos[idx])",
+        "                obs = decode_sentinel(inputs_embeds[b, p])",
+        "                if obs is None and text_embeds is not None and np.array_equal(inputs_embeds[b, p], text_embeds[b, p]):",
+        "                    prov_viol += 1",
+        "                elif obs is not None and obs != exp_origins[idx]:",
+        "                    prov_viol += 1",
+        "        if position_ids is not None and position_ids.ndim == 3:",
+        "            exp = compute_expected_mrope(input_ids[b], attn[b], spec['images'])",
+        "            if exp is None:",
+        "                mrope_viol += 1",
+        "            else:",
+        "                act = np.flatnonzero(attn[b] != 0)",
+        "                if act.size > 0:",
+        "                    deltas = [(int(position_ids[0, b, int(s)]) - int(exp[0, int(s)]), int(position_ids[1, b, int(s)]) - int(exp[1, int(s)]), int(position_ids[2, b, int(s)]) - int(exp[2, int(s)])) for s in act]",
+        "                    md = Counter(deltas).most_common(1)[0][0]",
+        "                    sh = md if (md[0] == md[1] == md[2]) else (md[0], md[0], md[0])",
+        "                    for s in act:",
+        "                        si = int(s)",
+        "                        if (int(position_ids[0, b, si]), int(position_ids[1, b, si]), int(position_ids[2, b, si])) != (int(exp[0, si]) + sh[0], int(exp[1, si]) + sh[1], int(exp[2, si]) + sh[2]):",
+        "                            mrope_viol += 1",
+        "    ok = (NEED_PROV or NEED_MROPE) and (not NEED_PROV or prov_viol > 0) and (not NEED_MROPE or mrope_viol > 0)",
+        "    if not ok:",
+        "        print(f'CAPTURED TRACE REPRODUCER: did not match target engines (prov={prov_viol}, mrope={mrope_viol})')",
+        "        return 0",
+        "    print(f'REPRODUCED CAPTURED TRACE FAILURE: prov={prov_viol}, mrope={mrope_viol} (causes={EXPECTED_CAUSES})')",
+        "    return 1",
+        "",
+        "if __name__ == '__main__':",
+        "    raise SystemExit(main())",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def minimize_captured_trace(
+    manifest: MultimodalManifest,
+    input_ids: NDArray[Any],
+    *,
+    inputs_embeds: NDArray[Any] | None = None,
+    position_ids: NDArray[Any] | None = None,
+    attention_mask: NDArray[Any] | None = None,
+    text_embeds: NDArray[Any] | None = None,
+) -> MinimizationResult:
+    """Run Zeller ddmin directly on a REAL captured failing trace (.npz arrays).
+
+    Preserves logical beam groups (rows sharing a non-None `beam_group_id`) as atomic units
+    so beam-expansion bugs remain well-formed during minimization, and emits a standalone
+    zero-pixbind reproducer script embedding the minimized real arrays.
+    """
+    initial = verify_multimodal_binding(
+        manifest,
+        input_ids,
+        inputs_embeds=inputs_embeds,
+        position_ids=position_ids,
+        attention_mask=attention_mask,
+        text_embeds=text_embeds,
+    )
+    if initial.verdict != EpistemicVerdict.UNSAFE or not initial.causes:
+        raise ValueError(
+            f"Cannot minimize non-UNSAFE captured trace (verdict={initial.verdict.value})"
+        )
+
+    target_causes = set(initial.causes)
+    probes = 1
+
+    # Group batch rows by logical sample / beam_group_id so beam groups stay intact
+    groups: list[list[int]] = []
+    seen_bg: dict[int, int] = {}
+    for idx, s in enumerate(manifest.samples):
+        if s.beam_group_id is not None:
+            if s.beam_group_id in seen_bg:
+                groups[seen_bg[s.beam_group_id]].append(idx)
+            else:
+                seen_bg[s.beam_group_id] = len(groups)
+                groups.append([idx])
+        else:
+            groups.append([idx])
+
+    ids_arr = np.asarray(input_ids)
+    emb_arr = np.asarray(inputs_embeds) if inputs_embeds is not None else None
+    pos_arr = np.asarray(position_ids) if position_ids is not None else None
+    attn_arr = np.asarray(attention_mask) if attention_mask is not None else None
+    txt_arr = np.asarray(text_embeds) if text_embeds is not None else None
+
+    def _slice_and_verify(group_idxs: list[int]) -> tuple[MultimodalManifest, list[int], VerificationReport]:
+        row_idxs = sorted(r for g in group_idxs for r in groups[g])
+        sub_manifest = manifest.model_copy(
+            update={"samples": [manifest.samples[r] for r in row_idxs]}
+        )
+        sub_ids = ids_arr[row_idxs]
+        sub_emb = emb_arr[row_idxs] if emb_arr is not None else None
+        sub_txt = txt_arr[row_idxs] if txt_arr is not None else None
+        sub_attn = attn_arr[row_idxs] if attn_arr is not None else None
+        sub_pos = (
+            pos_arr[:, row_idxs, :]
+            if (pos_arr is not None and pos_arr.ndim == 3)
+            else (pos_arr[row_idxs] if pos_arr is not None else None)
+        )
+        rep = verify_multimodal_binding(
+            sub_manifest,
+            sub_ids,
+            inputs_embeds=sub_emb,
+            text_embeds=sub_txt,
+            position_ids=sub_pos,
+            attention_mask=sub_attn,
+        )
+        return sub_manifest, row_idxs, rep
+
+    def _group_pred(g_idxs: list[int]) -> bool:
+        nonlocal probes
+        if not g_idxs:
+            return False
+        probes += 1
+        try:
+            _, _, rep = _slice_and_verify(g_idxs)
+            return _preserves_causes(rep, target_causes)
+        except Exception:
+            return False
+
+    all_g = list(range(len(groups)))
+    kept_g = _ddmin_indices(all_g, _group_pred, allow_empty=False) if len(groups) > 1 else all_g
+    min_manifest, kept_rows, final_rep = _slice_and_verify(kept_g)
+    probes += 1
+    if not _preserves_causes(final_rep, target_causes):
+        raise RuntimeError("Internal ddmin invariant violated on captured trace minimization.")
+
+    preserved = sorted(set(final_rep.causes), key=lambda c: c.value)
+    sub_pos_final = (
+        pos_arr[:, kept_rows, :]
+        if (pos_arr is not None and pos_arr.ndim == 3)
+        else (pos_arr[kept_rows] if pos_arr is not None else None)
+    )
+    need_prov = bool(final_rep.provenance and final_rep.provenance.verdict == EpistemicVerdict.UNSAFE)
+    need_mrope = bool(final_rep.mrope and final_rep.mrope.verdict == EpistemicVerdict.UNSAFE)
+    repro = _generate_captured_trace_reproducer(
+        min_manifest,
+        ids_arr[kept_rows],
+        inputs_embeds=emb_arr[kept_rows] if emb_arr is not None else None,
+        text_embeds=txt_arr[kept_rows] if txt_arr is not None else None,
+        position_ids=sub_pos_final,
+        attention_mask=attn_arr[kept_rows] if attn_arr is not None else None,
+        need_prov=need_prov,
+        need_mrope=need_mrope,
+        preserved_causes=preserved,
+    )
+    return MinimizationResult(
+        original_samples=len(manifest.samples),
+        original_images=sum(len(s.images) for s in manifest.samples),
+        minimized_samples=len(min_manifest.samples),
+        minimized_images=sum(len(s.images) for s in min_manifest.samples),
+        target_causes=sorted(target_causes, key=lambda c: c.value),
+        preserved_causes=preserved,
+        probes_executed=probes,
+        kept_sample_indices=kept_rows,
+        reproducer_code=repro,
     )

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pixbind"
-version = "0.1.0"
+version = "0.2.0"
 description = "Prove your VLM sees the right image in the right place: deterministic visual-feature provenance & 3D M-RoPE lattice verifier. Zero GPUs, zero downloaded weights."
 readme = "README.md"
 license = { text = "Apache-2.0" }

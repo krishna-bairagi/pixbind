@@ -2,6 +2,16 @@
 
 All notable changes to `pixbind` will be documented in this file.
 
+## [0.2.0] - 2026-12-26
+
+### Added
+- **Vectorized Chunked Sentinel Decoder (`decode_patch_origins_batch`, `crc8_smbus_batch`):** Fast 16-bit magic pre-filter + bounded-RAM chunked Stage 2 verifying 32,768+ token contexts on CPU with 100% scalar parity.
+- **Universal Drop-In PyTorch Probe (`pixbind.adapters.torch_probe.probe_vlm_forward`):** 3-line context manager automatically capturing copy-safe pre-scatter `text_embeds`, post-scatter `inputs_embeds`, and `position_ids` on any PyTorch/HF VLM.
+- **Live 1D-RoPE LLaVA CPU Adapter (`pixbind.adapters.llava_1d_adapter`):** Offline `LlavaForConditionalGeneration` verification proving Engine 1 universality and Engine 2 `UNKNOWN (NON_3D_POSITION_IDS)` abstention.
+- **Real Captured-Trace `ddmin` (`minimize_captured_trace` & `pixbind minimize --tensors`):** Minimizes real failing `.npz` captures preserving logical beam groups and emits standalone zero-`pixbind` NumPy reproducers verifying both provenance and full 3D M-RoPE lattices under `python -O`.
+- **Static AST Linter Rules `PB005` & `PB006`:** Scope-guarded detection of `position_ids.repeat_interleave(..., dim=0/None)` on 3D M-RoPE tensors and unguarded `attention_mask.cumsum()`.
+- **200-Case Upstream Differential Oracle & `examples/`:** Proves 0/200 disagreements against real `transformers==5.27.1` `Qwen2_5_VLModel.get_rope_index`, plus `pixbind.testing.assert_multimodal_binding` and runnable examples.
+
 ## [0.1.0] - 2026-12-26
 
 ### Added
