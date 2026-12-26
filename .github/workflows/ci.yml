@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Sync dependencies (CPU-only dev + transformers oracle)
+        env:
+          UV_INDEX_STRATEGY: unsafe-best-match
+        run: |
+          uv venv --python ${{ matrix.python-version }}
+          uv pip install --python .venv/bin/python --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple "torch>=2.4"
+          uv pip install --python .venv/bin/python -e ".[dev]"
+
+      - name: Ruff lint
+        run: .venv/bin/ruff check src tests
+
+      - name: Mypy strict
+        run: .venv/bin/mypy --strict src
+
+      - name: Pytest (offline CPU)
+        env:
+          HF_HUB_OFFLINE: "1"
+        run: .venv/bin/pytest -v
+
+      - name: CLI demo & 25-case PixBindBench
+        run: |
+          .venv/bin/pixbind demo
+          .venv/bin/pixbind bench
+
+  wheel-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build wheel & sdist
+        run: uv build
+
+      - name: Smoke-test isolated pure-Python/NumPy wheel (NO pytest, torch, or transformers)
+        run: |
+          uv venv /tmp/pixbind-smoke --python 3.13
+          uv pip install --python /tmp/pixbind-smoke/bin/python dist/*.whl
+          /tmp/pixbind-smoke/bin/python -c "
+          import importlib.util, pixbind
+          for forbidden in ('pytest', 'torch', 'transformers'):
+              assert importlib.util.find_spec(forbidden) is None, f'Unexpected dep: {forbidden}'
+          summary = pixbind.run_benchmark()
+          assert summary.passed_cases == summary.total_cases == 25, summary
+          print('ISOLATED WHEEL SMOKE OK:', summary.passed_cases, '/', summary.total_cases)
+          "
+          /tmp/pixbind-smoke/bin/pixbind demo
+          /tmp/pixbind-smoke/bin/pixbind bench
